@@ -118,7 +118,7 @@ llm:
           body: '{"error":"Request contains sensitive information."}'
 ```
 
-The `rejection` settings apply only when the guard rejects content. They do not apply to a guard in `audit` mode or to a regex guard that masks content. This syntax applies to the standalone configuration; Kubernetes resources use `response.message` and `response.statusCode` instead.
+The `rejection` settings apply only when the guard rejects content. They do not apply to a guard in `audit` mode or to a regex guard that masks content. This syntax applies to the standalone configuration. Kubernetes resources use `response.message`, `response.statusCode`, and `response.headers`, which is a list of `name` and `value` entries that are added to the response. Kubernetes has no `set` or `remove`.
 
 ## Audit mode {#audit}
 
@@ -132,7 +132,7 @@ The following guardrail runs a credit card detector and OpenAI moderation, both 
 > Audit mode changes only whether the gateway acts on the verdict. The guard still calls its provider, so an external guard in audit mode adds the same latency and the same provider cost as an enforcing guard.
 
 ```yaml
-# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+# yaml-language-server: $schema={{< reuse "agw-docs/snippets/schema.md" >}}
 llm:
   models:
   - name: gpt-4o
@@ -156,6 +156,83 @@ llm:
 Set `failureMode` on a `webhook`, `openAIModeration`, `bedrockGuardrails`, `googleModelArmor`, or `azureContentSafety` guard to choose what happens when the provider is unreachable or returns an error. The default, `failClosed`, rejects the request or response. Set `failureMode: failOpen` to let the content continue unchanged instead.
 
 A provider error is not a verdict, so `action: audit` does not change how an error is handled. An audit guard with the default `failureMode` still rejects traffic when the provider call fails.
+
+A guard that fails closed returns a `503 Service Unavailable` response instead of the `403` that a rejection returns. A client can therefore tell a provider failure from a verdict. The body is `failed to process LLM request` for a request guard. For a response guard, the body is `failed to process LLM response`. A guard that fails open records a `failOpen` action in the guardrail decisions of the access log, such as `agw.ai.guardrails=[{"phase": "request", "guard": "webhook", "action": "failOpen"}]`.
+
+The following steps show both failure modes with a webhook guard whose webhook is not running.
+
+1. Create a configuration with two models. Both models use a webhook guard on `localhost:9999`, where no webhook runs. The `fail-closed` model keeps the default `failureMode`. The `fail-open` model sets `failOpen`.
+
+   ```yaml
+   cat <<EOF > config.yaml
+   # yaml-language-server: \$schema={{< reuse "agw-docs/snippets/schema.md" >}}
+   llm:
+     models:
+     - name: fail-closed
+       provider: openAI
+       params:
+         model: gpt-4o-mini
+         apiKey: "$OPENAI_API_KEY"
+       guardrails:
+         request:
+         - webhook:
+             target:
+               host: localhost:9999
+     - name: fail-open
+       provider: openAI
+       params:
+         model: gpt-4o-mini
+         apiKey: "$OPENAI_API_KEY"
+       guardrails:
+         request:
+         - webhook:
+             target:
+               host: localhost:9999
+             failureMode: failOpen
+   EOF
+   ```
+
+   | Field | Description |
+   | -- | -- |
+   | `webhook.target.host` | The webhook address. Nothing listens on `localhost:9999`. Every call to the webhook fails. |
+   | `webhook.failureMode` | What happens when the webhook call fails. The default, `failClosed`, rejects the request with a `503` response. `failOpen` lets the request continue to the LLM. |
+
+2. Start agentgateway with the configuration.
+
+   ```sh
+   agentgateway -f config.yaml
+   ```
+
+3. In a second terminal, send a request to the `fail-closed` model. The guard cannot reach the webhook and rejects the request with a `503` response.
+
+   ```sh
+   curl -s -w "\n%{http_code}\n" http://localhost:4000/v1/chat/completions \
+     -H "content-type: application/json" \
+     -d '{"model": "fail-closed", "messages": [{"role": "user", "content": "Hello!"}]}'
+   ```
+
+   Example output:
+
+   ```console
+   failed to process LLM request
+   503
+   ```
+
+4. Send the same request to the `fail-open` model. The guard lets the request continue to OpenAI. The response has a `200` status code.
+
+   ```sh
+   curl -s -o /dev/null -w "%{http_code}\n" http://localhost:4000/v1/chat/completions \
+     -H "content-type: application/json" \
+     -d '{"model": "fail-open", "messages": [{"role": "user", "content": "Hello!"}]}'
+   ```
+
+   Example output:
+
+   ```console
+   200
+   ```
+
+   The access log line for the request records the `failOpen` action.
 
 ## Guard scope {#scope}
 
@@ -220,6 +297,9 @@ A webhook always receives the request messages or response choices. You cannot c
 
 Other values prevent the configuration from loading.
 
+> [!NOTE]
+> For a buffered response, each choice that a webhook receives includes only the message text. Unlike the other response guards, a webhook does not receive the model's reasoning, such as `reasoning_content` or an Anthropic `thinking` block. When streaming guardrails are enabled, a webhook does receive the reasoning of a streamed response. To check reasoning in buffered responses, add a `regex` guard, or another guard that reads `messages`, next to the webhook.
+
 ## Shared and model-specific guardrails
 
 Use `llm.policies.guardrails` to define a shared baseline for every LLM model. You can then add extra guardrails on an individual model with `llm.models[].guardrails`.
@@ -260,6 +340,24 @@ llm:
 > To protect a streamed response, use `action: reject`. When the guard matches, agentgateway ends the stream and sends a `guardrail_blocked` error event to the client.
 
 Request guards do not have this limit. A request is buffered before it reaches the LLM provider, so both `mask` and `reject` apply to requests whether or not the client asks for a streamed response.
+
+### Streaming latency {#streaming-latency}
+
+When you set `streaming: Enabled` and configure at least one response guard, agentgateway does not forward each streamed chunk when it arrives. Instead, the proxy repeats the following cycle until the response ends:
+
+1. The proxy holds chunks until it collects 1024 bytes of response text, including reasoning text, or until the response ends.
+2. The response guards check that text.
+3. If the guards pass, the proxy sends the held chunks to the client. If a guard blocks the text, the proxy drops the held chunks and ends the stream. Text that the proxy sent in an earlier cycle already reached the client.
+
+This behavior applies to SSE responses and to the text deltas of OpenAI Realtime WebSocket traffic.
+
+If one server-sent event is larger than the body buffer limit, the response guards do not check that event. The proxy forwards the event to the client unchecked, so its content bypasses the response guards. The guards still check the events that follow. For LLM traffic, the buffer limit is 32 MiB by default. To raise it, set `frontendPolicies.http.maxBufferSize`. This value replaces the 32 MiB default, so a value under 32 MiB lowers the limit for LLM traffic. For more information, see [Body buffering]({{< link-hextra path="/documentation/configuration/traffic-management/buffer/" >}}).
+
+Response guards change how a streamed response reaches the client in the following ways:
+
+- **A short response arrives as one chunk.** If the response has less than 1024 bytes of text, the client receives the full response at once when the response ends. This is expected behavior, not a bug.
+- **The time to first byte increases, and the rest of the response arrives in bursts.** The client gets the first chunk only after the LLM generates 1024 bytes of text and the guards check it. After that, the response arrives in bursts of about 1024 bytes of text. Each check adds the latency of the guard, such as a call to an external moderation service or a webhook.
+- **You cannot change the threshold.** No setting or environment variable changes the 1024-byte value. If your clients need the first tokens immediately, leave `streaming` unset or set it to `Disabled`. Streamed responses then reach the client without delay, but the response guards do not check them. The guards still check buffered responses.
 
 ## Choosing the right approach
 
